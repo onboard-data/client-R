@@ -188,12 +188,19 @@ get_points_by_ids <- function(point_ids, verbose = TRUE){
 
       points_chunk <- api.request(endpoint = endpoint, verbose = verbose)
 
-      # Handle state_text columns if they exist
-      if ("state_text" %in% names(points_chunk)) {
+      # Flatten nested data.frame columns (e.g. equipment_enums) into top-level
+      # columns (equipment_enums.<name>); rbind.fill can't combine data.frame columns
+      points_chunk <- jsonlite::flatten(points_chunk)
+
+      # Combine all state_text columns (state_text, state_text.*) into one
+      # state_text column, separated by ", "
+      state_cols <- grep("^state_text", names(points_chunk), value = TRUE)
+      if (length(state_cols) > 0) {
         points_chunk <- points_chunk %>%
           rowwise() %>%
-          mutate(state_text = paste(na.omit(unlist(state_text)), collapse = ", ")) %>%
-          ungroup()
+          mutate(state_text = paste(na.omit(unlist(c_across(all_of(state_cols)))), collapse = ", ")) %>%
+          ungroup() %>%
+          select(-any_of(setdiff(state_cols, "state_text")))
       }
 
       points_chunk
@@ -436,7 +443,7 @@ get_metadata <- function(orgs = NULL,
   drop_cols <- paste(c(
     "p.building_id", "d.building_id", "_type_name", "_type_abbr", "_subtype",
     "flow", "\\.y", "measurement",
-    "raw_unit_id", "hash", "e.points", "e.tags"
+    "raw_unit_id", "hash", "e.points", "e.tags", "equipment_enums"
   ), collapse = "|")
 
   metadata <- metadata %>%
