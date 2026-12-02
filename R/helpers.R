@@ -11,9 +11,10 @@
 convert_to_datetime <- function(x) {
   x %>%
     mutate(across(
-      any_of(
+      ends_with(
         c("created","modified","last_discovery","last_published",
-          "last_updated","first_updated","last_heartbeat","password_reset","last_login")),
+          "last_updated","first_updated","last_heartbeat","password_reset",
+          "last_login","time")),
       ~ {
         suppressWarnings(
           dplyr::case_when(

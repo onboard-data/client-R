@@ -3,10 +3,7 @@
 #' Fetch and Normalize a Staging Resource
 #'
 #' Internal helper shared by `get_staging_equipment()`, `get_staging_devices()`,
-#' and `get_staging_points()`. Fetches a staging sub-resource for a building,
-#' flattens the JSON response into a data.frame, converts known timestamp
-#' columns, and prefixes every column name so the resource can be safely
-#' joined with the others later on.
+#' and `get_staging_points()`.
 #'
 #' @param building_id Integer. ID of the building.
 #' @param resource Character. Staging sub-resource path segment, e.g.
@@ -38,12 +35,121 @@
     data <- placeholder
   } else {
     data <- jsonlite::fromJSON(jsonlite::toJSON(data), flatten = TRUE) %>%
+      # Convert list-column elements into character
+      mutate(across(where(is.list), ~ vapply(., toString, character(1)))) %>%
       convert_to_datetime()
   }
 
   names(data) <- paste0(prefix, names(data))
 
   data
+}
+
+#' Collect Auto-Tagger Predictions into One List-Column
+#'
+#' Internal helper shared by `get_staging_equipment()` and
+#' `get_staging_points()`. Finds all columns matching `pattern`, turns each
+#' row's non-missing values into `"<label>: <value>"` strings (label = column
+#' name minus `strip_prefix`), stores them as a single list-column `out_col`,
+#' and drops the original columns. Works column-wise on the whole data.frame,
+#' so no reshaping or joins are needed and row count never changes. Always adds
+#' `out_col` (rows with no predictions hold `NULL`), even if nothing matched.
+#'
+#' @param df A data.frame.
+#' @param pattern Regex matching the prediction columns.
+#' @param strip_prefix Literal prefix removed from column names to form labels.
+#' @param out_col Name of the list-column to create.
+#' @noRd
+.collect_tagger_preds <- function(df, pattern, strip_prefix, out_col) {
+
+  cols <- grep(pattern, names(df), value = TRUE)
+  df[[out_col]] <- vector("list", nrow(df))
+
+  if (length(cols) == 0) {
+    return(df)
+  }
+
+  labels <- sub(strip_prefix, "", cols, fixed = TRUE)
+
+  # One "<label>: <value>" character vector per column (NA where missing),
+  # bound into a rows x columns matrix
+  mat <- do.call(cbind, Map(function(col, label) {
+    ifelse(is.na(df[[col]]), NA_character_, paste0(label, ": ", df[[col]]))
+  }, cols, labels))
+
+  df[[out_col]] <- lapply(seq_len(nrow(mat)), function(i) {
+    hits <- mat[i, ][!is.na(mat[i, ])]
+    if (length(hits) > 0) unname(hits)
+  })
+
+  df[setdiff(names(df), cols)]
+}
+
+#' Collapse Several Columns into One String Column
+#'
+#' Internal helper for `get_staging_points()` (state text). Pastes the
+#' non-missing, non-empty values of `cols` in each row together with `sep`;
+#' rows with nothing to combine get `NA`.
+#'
+#' @param df A data.frame.
+#' @param cols Character vector of column names to combine.
+#' @param sep Separator. Defaults to `", "`.
+#'
+#' @return A character vector with one element per row of `df`.
+#' @noRd
+.collapse_cols <- function(df, cols, sep = ", ") {
+
+  if (length(cols) == 0) {
+    return(rep(NA_character_, nrow(df)))
+  }
+
+  mat <- as.matrix(df[cols])
+
+  out <- vapply(seq_len(nrow(mat)), function(i) {
+    v <- mat[i, ]
+    paste(v[!is.na(v) & v != ""], collapse = sep)
+  }, character(1))
+
+  out[out == ""] <- NA_character_
+  out
+}
+
+#' Expand Equipment-Enum Columns into One Row per Equipment
+#'
+#' Internal helper for `get_staging_points()`. Points carry one column per
+#' candidate equipment (`<prefix><equip_id>`); any non-missing, non-empty value
+#' means that equipment applies. This repeats each point once per applicable
+#' equipment, with the id in `p.equip_id` (`NA` if none), and drops all
+#' `equip_enum` columns. Original row order is preserved.
+#'
+#' @param df A data.frame.
+#' @param prefix Literal column-name prefix before the equipment id.
+#' @noRd
+.expand_enums <- function(df, prefix = "p.equip_enums.") {
+
+  enum_cols <- grep("equip_enum", names(df), value = TRUE)
+  id_cols <- enum_cols[startsWith(enum_cols, prefix)]
+
+  hit_rows <- integer(0)
+  hit_ids <- character(0)
+
+  if (length(id_cols) > 0) {
+    mat <- as.matrix(df[id_cols])
+    hits <- which(!is.na(mat) & mat != "", arr.ind = TRUE)
+    hit_rows <- hits[, "row"]
+    hit_ids <- substring(id_cols[hits[, "col"]], nchar(prefix) + 1)
+  }
+
+  # Points with no applicable equipment are kept, with p.equip_id = NA
+  no_hit_rows <- setdiff(seq_len(nrow(df)), hit_rows)
+  idx <- c(hit_rows, no_hit_rows)
+
+  out <- df[idx, setdiff(names(df), enum_cols), drop = FALSE]
+  out$p.equip_id <- c(hit_ids, rep(NA_character_, length(no_hit_rows)))
+
+  out <- out[order(idx), , drop = FALSE]
+  rownames(out) <- NULL
+  out
 }
 
 # Equipment ----------------------------------------------------
@@ -61,7 +167,11 @@ get_staging_equipment <- function(building_id, verbose = TRUE) {
     prefix = "e.",
     placeholder = data.frame(equip_id = NA, equipment_type_id = NA),
     verbose = verbose
-  )
+  ) %>%
+    # Auto-tagger results -> one list-column
+    .collect_tagger_preds("equip_type_preds",
+                          "e.data.auto_tagger.equip_type_preds.",
+                          "e.equip_type_preds")
 }
 
 # Devices ------------------------------------------------------
@@ -94,15 +204,25 @@ get_staging_points <- function(building_id, verbose = TRUE) {
     building_id = building_id,
     resource = "points",
     prefix = "p.",
-    placeholder = data.frame(equip_ids = NA, staging_device_id = NA, point_type_id = NA, raw_unit_id = NA, topic = NA),
+    placeholder = data.frame(equip_enums = NA, staging_device_id = NA, point_type_id = NA, raw_unit_id = NA, topic = NA),
     verbose = verbose,
     response_body = "json"
   )
+  
+  # Auto-tagger results -> one list-column
+  points <- .collect_tagger_preds(points,
+                                  "point_type_preds",
+                                  "p.data.auto_tagger.point_type_preds.",
+                                  "p.point_type_preds")
 
-  points %>%
-    mutate(across(where(is.list), ~ sapply(., toString))) %>% # Convert list elements into character
-    separate_rows(p.equip_ids, sep = ",\\s*") %>% # Split by comma and optional space
-    mutate(p.equip_ids = as.character(p.equip_ids))
+  # State text columns -> one p.state_text column
+  state_text_cols <- grep("state_text", names(points), value = TRUE)
+  state_text <- .collapse_cols(points, state_text_cols)
+  points <- points[setdiff(names(points), state_text_cols)]
+  points$p.state_text <- state_text
+
+  # Equipment enums -> one row per applicable equipment (p.equip_id)
+  .expand_enums(points)
 }
 
 # Combined Data --------------------------------------------------------
@@ -133,7 +253,7 @@ get_staging_data <- function(buildings, verbose = TRUE) {
       mutate(building_name = bldg_name)
 
     points %>%
-      full_join(equip, by = c("p.equip_ids" = "e.equip_id")) %>%
+      full_join(equip, by = c("p.equip_id" = "e.equip_id")) %>%
       mutate(across(c("p.staging_device_id", ends_with("type_id"), ends_with("unit_id")),
                     ~ as.integer(.))) %>%
       full_join(devices, by = c("p.staging_device_id" = "d.staging_id")) %>%
@@ -152,7 +272,7 @@ get_staging_data <- function(buildings, verbose = TRUE) {
 
   # Cleanup
   staging_data <- staging_data %>%
-    select(-contains(c("state_text", "@prop")))
+    select(-contains(c("@prop")))
 
   # Fetch data-model lookups once (not per building)
   point_types <- api.request("pointtypes", verbose = FALSE)
@@ -587,7 +707,7 @@ unpublish <- function(building,
         location_names = .as_list_if_scalar(g$location_names),
         equipment_ids = .as_list_if_scalar(g$equipment_ids)
       ),
-      verbose = verbose
+      verbose = FALSE  # keep HTTP logs from interleaving with the progress bar
     )
 
     if (verbose) utils::setTxtProgressBar(pb, i)

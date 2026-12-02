@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- get_staging_equipment() and get_staging_points() now collect auto-tagger predictions into list-columns (e.equip_type_preds, p.point_type_preds), combine state text into a single p.state_text column, and expand equipment enums into p.equip_id, using column-wise helpers instead of pivot/join steps (faster, and no longer errors when a building has no tagger/enum data).
+- Requires R >= 4.1.0 (native pipe).
+
+### Removed
+
+- publish() no longer has a `topics` argument.
+
 ## [3.0.0] - 2026-07-21
 
 ### Added
