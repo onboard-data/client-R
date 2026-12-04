@@ -398,6 +398,7 @@ get_metadata <- function(orgs = NULL,
   }
 
   query <- PointSelector()
+  query$orgs = orgs
   query$buildings <- building_ids
   query$point_ids = point_ids
   query$point_names = point_names
